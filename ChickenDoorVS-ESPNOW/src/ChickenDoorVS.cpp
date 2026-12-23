@@ -1119,6 +1119,8 @@ void updateStatus()
   {
     Serial.println("Update State");
 
+    printDoorState();
+
     // Read ADC value
     int adcValue = analogRead(BATTERY_PIN);
     //Serial.println(adcValue, 2);
@@ -1308,7 +1310,7 @@ static void noteSendSuccess() {
   nextSendAttemptMs = 0;
   lastServerContactMs = millis();
   sendOk = true;
-  printDoorState();
+  //printDoorState();
 }
 
 // Two short attempts. A FAIL callback ends that attempt immediately instead
