@@ -29,14 +29,10 @@
 #include <freertos/queue.h>
 
 #include "KeepTime.h"
+#include "secrets.h"
 
-// -------------- Config --------------
-const char *WIFI_SSID = "XXXX";
-const char *WIFI_PASS = "XXXX";
-// Configure MQTT Broker connection
-const char* mqtt_url = "mqtt://192.168.X.X:1883";
-const char* mqtt_user = "XXXXX";
-const char* mqtt_pwd = "XXXX";
+// Wi-Fi and MQTT credentials are compiled in from secrets.txt.
+// See scripts/gen_secrets.py.
 char mqtt_client_id[24];
 
 
@@ -1631,9 +1627,9 @@ void setup() {
   Serial.println(mqtt_client_id);
 
   mqtt.setClientId(mqtt_client_id);
-  mqtt.setCredentials(mqtt_user,mqtt_pwd);
-  
-  mqtt.setServer(mqtt_url);
+  mqtt.setCredentials(MQTT_USER, MQTT_PASS);
+
+  mqtt.setServer(MQTT_URL);
 
   // esp-mqtt rejects a publish larger than the output buffer (default 1024).
   // With out_size left at 0, this size is used for both directions.
