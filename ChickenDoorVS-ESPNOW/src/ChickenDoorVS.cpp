@@ -1,11 +1,9 @@
 #include <Arduino.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
-#include <esp_camera.h>
-#include <esp_sleep.h>
 #include <WiFi.h>
 
-#include <queue>
+#include <deque>
 
 #include "TimeHandler.h"
 
@@ -149,8 +147,8 @@ std::deque<CmdQInfo> processCmdQ;
 
 const uint8_t discoverChannels[] = {7,6,11,1,2,3,4,5,8,9,10};  // standard non-overlapping set;
                                         // extend to 1..13 for a full sweep
-const uint8_t TRIES_PER_CHANNEL = 3;
-const uint32_t WAIT_PER_TRY_MS  = 3000;
+const uint8_t TRIES_PER_CHANNEL = 2;
+const uint32_t WAIT_PER_TRY_MS  = 350;
 
 // Receiver must decode packets into this:
 struct DiscoveredServer {
@@ -159,23 +157,40 @@ struct DiscoveredServer {
 };
 
 #define MAX_SEND_FAIL_CNT   20
-#define MAX_SERVER_TIMEOUT  (120UL * 60UL * 1000UL)    // Reconnect to bridge if thought lost make sure this is bigger than any polling delay
+#define MAX_SERVER_TIMEOUT  (20UL * 60UL * 1000UL)     // no ACK and no RX
 #define UPDATE_DEVICETIME (15UL * 60UL)  //seconds between updating devicetime from server (also used to make server ping me)
 #define UPDATE_STATUS_TIME (10UL * 60UL * 1000UL) // in milliseconds
-#define MISSING_BRIDGE_RETEST (10UL * 60UL * 1000UL)
-
-#define SLEEP_NO_BRIDGE (5UL * 60UL * 1000UL)  //ms seconds to go to sleep before next bridge try
-#define uMS_TO_microS_FACTOR 1000ULL // Conversion factor ms to microseconds
+// While the link is down, sweep channels at this interval. Between sweeps
+// the radio stays on the last channel so a command can still arrive.
+#define FULL_SWEEP_INTERVAL (3UL * 60UL * 1000UL)
+#define SEND_BACKOFF_MIN_MS 1000UL
+#define SEND_BACKOFF_MAX_MS 30000UL
+#define SEND_ATTEMPTS 2
+#define SEND_ATTEMPT_TIMEOUT_MS 200
+#define LISTEN_PROBE_MIN_MS 2000UL
+#define LISTEN_PROBE_MAX_MS 30000UL
 
 DiscoveredServer foundServer;
 volatile bool     haveServer = false;
+volatile bool     discoverAck = false;
 uint32_t lastServerContactMs = 0;
-uint32_t lastServerConnectAttempt = 0;
+uint32_t lastFullSweepMs = 0;
 int  sendFailCnt = 0;
 volatile bool sendOk      = false;
 
+// Data-queue backoff. Starts at 1s and caps at 30s so a dead peer is not
+// polled in a tight TX loop, but a recovered peer is retried within 30s.
+uint32_t nextSendAttemptMs = 0;
+uint32_t sendBackoffMs = SEND_BACKOFF_MIN_MS;
 
-unsigned long lastReconnectAttempt = 0;
+// Registration probe used only while no bridge is registered.
+uint32_t nextListenProbeMs = 0;
+uint32_t listenBackoffMs = LISTEN_PROBE_MIN_MS;
+
+// 0 = waiting for the send callback, 1 = ACK, -1 = callback FAIL.
+// txWait drops a callback that lands after we already gave up on that send.
+volatile int8_t txState = 0;
+volatile bool txWait = false;
 
 //unsigned long previousMillis = 0;
 //unsigned long CHECK_WIFI_TIME = 10000;
@@ -216,88 +231,75 @@ void addPeer(const uint8_t* mac, int channel) {
     }
 }
 
-/// @brief Chickendoor only sends states so ignoring new updates that haven't been sent is fine
-/// @param msgType 
-/// @param msgs 
-/// @return 
-bool isNewMsg(MsgType msgType,const uint8_t* buf,int bufLen)
+void checkDoorStateChange();
+void checkManualDoorSwitch();
+void runMotorClose();
+void runMotorOpen();
+void processQCommands(int max);
+void serviceLocalDoor();
+void radioArmedForCommands();
+
+/// @brief Keep one outstanding payload per message type so a dead link
+/// cannot stack voltage/time updates. Identical payloads are ignored.
+bool upsertQueuedMessage(MsgType msgType, const uint8_t* buf, int bufLen)
 {
-  bool notFound = true;
-
-//  Serial.printf("isNewMsg: %d\n",msgType);
-  for (MsgInfo c : sendMsgQ)  
+  for (size_t i = 0; i < sendMsgQ.size(); i++)
   {
-    if (c.msgType == msgType)
+    MsgInfo &c = sendMsgQ[i];
+    if (c.msgType != msgType)
     {
-      // Compare entire message
-      if (c.bufferLen == bufLen)
-      {
-        if (0 != bufLen)
-        {
-          if (0 == memcmp(c.buffer,buf,bufLen))
-          {    
-            notFound = false;
-          }
-        }
-        else
-        {
-          notFound = false;
-        }
-      }
+      continue;
     }
+    if (c.buffer && c.bufferLen == bufLen && 0 == memcmp(c.buffer, buf, bufLen))
+    {
+      return true;
+    }
+    uint8_t* nbuf = (uint8_t*)malloc(bufLen);
+    if (nullptr == nbuf)
+    {
+      return true;
+    }
+    free(c.buffer);
+    memcpy(nbuf, buf, bufLen);
+    c.buffer = nbuf;
+    c.bufferLen = bufLen;
+    return true;
   }
-  if (!notFound)
-  {
-    Serial.printf("Duplicate message: %d\n",msgType);
-  }
-
-  return notFound;
+  return false;
 }
 
-
 void queueSendMessage(const uint8_t* buf,int bufLen) {
-  if (sendMsgQ.size() < MAX_MESSAGES)
+  if (bufLen <= 0)
   {
-//    Serial.printf("queueSendMessage: buflen=%d\n",buflen);
-
-    // Nothing there
-    if (bufLen > 0)
-    {
-      MsgType msgType = (MsgType)buf[0];
-      //Serial.printf("queueSendMessage: %d\n",msgType);
-
-      if (isNewMsg(msgType,buf,bufLen))
-      {
-        //Serial.println("queueSendMessage: add");
-        MsgInfo info;
-        info.msgType = msgType;
-
-        uint8_t* clientBuf = (uint8_t*)malloc(bufLen);
-        if (nullptr == clientBuf)
-        {
-          Serial.printf("queueMessage: Malloc failed (%d)",bufLen);         
-          return;
-        }
-        //Serial.println("queueSendMessage: copy");
-
-        memcpy(clientBuf,buf,bufLen);
-        info.buffer = clientBuf;
-        info.bufferLen = bufLen;
-
-        //Serial.printf("queueSendMessage: Push msg qsize=%d\n",sendMsgQ.size());
-        sendMsgQ.push_back(info);
-      }
-    }
-    else
-    {
-      Serial.println("queueSendMessage: buffer empty");
-    }
+    Serial.println("queueSendMessage: buffer empty");
+    return;
   }
-  else
+
+  MsgType msgType = (MsgType)buf[0];
+  if (upsertQueuedMessage(msgType, buf, bufLen))
+  {
+    return;
+  }
+
+  if (sendMsgQ.size() >= MAX_MESSAGES)
   {
     Serial.println("queueSendMessage: Q filled");
+    return;
   }
 
+  uint8_t* clientBuf = (uint8_t*)malloc(bufLen);
+  if (nullptr == clientBuf)
+  {
+    Serial.printf("queueMessage: Malloc failed (%d)",bufLen);
+    return;
+  }
+
+  memcpy(clientBuf,buf,bufLen);
+  MsgInfo info;
+  info.msgType = msgType;
+  info.buffer = clientBuf;
+  info.bufferLen = bufLen;
+  sendMsgQ.push_back(info);
 }
 
 bool GetPayloadBool(const uint8_t* payload,int len)
@@ -374,12 +376,17 @@ void queueSendMsgString(MsgType msgType,const char* str)
     }
 
     uint8_t* pkt = (uint8_t*)malloc(len + 3);
+    if (nullptr == pkt)
+    {
+      return;
+    }
 
     pkt[0] = msgType; pkt[1] = len;
     memcpy(pkt + 2, str, len+1);
 
     //Serial.printf("queueSendMsgString: %s %d\n",(char*)(pkt + 2),len);
-    queueSendMessage(pkt,len + 2);   
+    queueSendMessage(pkt,len + 2);
+    free(pkt);   
 }
 
 bool sendRequest(const uint8_t* mac) {
@@ -405,81 +412,136 @@ void logRadioState(const char* tag) {
                   prim, sec != WIFI_SECOND_CHAN_NONE ? "(+) HT40" : "");
 }
 
+// Promiscuous mode is only a momentary channel-lock helper. Leaving it on
+// disables Wi-Fi power save and wakes the CPU for every frame on the channel.
+// Modem sleep is left off: classic ESP32 drops ESP-NOW RX while the modem
+// sleeps, which would miss a remote open/relay (needs < 1s).
+void radioArmedForCommands() {
+  esp_wifi_set_promiscuous(false);
+  esp_wifi_set_ps(WIFI_PS_NONE);
+}
+
 void lockChannel(uint8_t ch) {
     esp_wifi_set_promiscuous(true);
     esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
-    esp_wifi_set_promiscuous(true);
-    //esp_wifi_set_promiscuous(false);
+    radioArmedForCommands();
 }
 
-void testBridge(const uint8_t* mac,int channel)
-{
-    lockChannel(channel);
-    //logRadioState("sweep");
+void serviceLocalDoor() {
+  checkDoorStateChange();
+  checkManualDoorSwitch();
+  processQCommands(4);
+  if (closeDoor)
+  {
+    closeDoor = false;
+    runMotorClose();
+  }
+  else if (openDoor)
+  {
+    openDoor = false;
+    runMotorOpen();
+  }
+}
 
+void waitForDiscover(uint32_t ms) {
+  uint32_t start = millis();
+  while (!discoverAck && (millis() - start) < ms) {
+    serviceLocalDoor();
+    delay(20);
+  }
+}
+
+// Returns true if this bridge answered. On failure a previously registered
+// bridge is restored so we keep listening on its channel.
+bool testBridge(const uint8_t* mac,int channel)
+{
+    DiscoveredServer previous = foundServer;
+    bool wasConnected = haveServer;
+
+    discoverAck = false;
     haveServer = false;
+
+    lockChannel(channel);
+
     memcpy(foundServer.mac,mac,sizeof(foundServer.mac));
     foundServer.channel = channel;
 
     addPeer(mac,channel);
 
-    for (int t = 0; !haveServer && (t < TRIES_PER_CHANNEL); t++) {
-        //Serial.printf("Broadcast to Channel %d\n",lastServerChannel);
-
+    for (int t = 0; !discoverAck && (t < TRIES_PER_CHANNEL); t++) {
         if (sendRequest(mac)) {
-          uint32_t until = millis() + WAIT_PER_TRY_MS;
-          while ((int32_t)(millis() - until) < 0) {
-              delay(250);   // recv callbacks fire in WiFi task context
-              //if ((int32_t)(millis() - deadline) >= 0) break;
-          }
+          waitForDiscover(WAIT_PER_TRY_MS);
         }
-        delay(250);
     }
 
-    if (!haveServer)
+    if (discoverAck && haveServer)
     {
-        esp_now_del_peer(mac);   // stay quiet again afterwards
+        if (wasConnected && (0 != memcmp(previous.mac, foundServer.mac, 6)))
+        {
+          esp_now_del_peer(previous.mac);
+        }
+        radioArmedForCommands();
+        return true;
     }
+
+    esp_now_del_peer(mac);
+    if (wasConnected)
+    {
+        foundServer = previous;
+        haveServer = true;
+        lockChannel(foundServer.channel);
+        addPeer(foundServer.mac, foundServer.channel);
+    }
+    else
+    {
+        haveServer = false;
+    }
+    radioArmedForCommands();
+    return false;
 }
 
 // Returns true if at least one bridge was found.
 bool discoverBridges(uint32_t timeout_ms) {
+    (void)timeout_ms;
 
     // attempt lastServer first
     if (-1 != lastServerChannel)
     {
       Serial.println("Try last server");
-      testBridge(lastServerMac,lastServerChannel);
-
-      if (!haveServer)
+      if (testBridge(lastServerMac,lastServerChannel))
       {
-          Serial.println("Failed to add last server");
-          lastServerChannel = -1;
+        return true;
       }
+      Serial.println("Failed to add last server");
     }
 
-    // try hardcoded
-    if (!haveServer)
+    // try hardcoded, unless it is the same radio we just tried
+    bool sameAsLast = (-1 != lastServerChannel)
+        && (lastServerChannel == SERVER_CHANNEL)
+        && (0 == memcmp(lastServerMac, SERVER_MAC, 6));
+    if (!sameAsLast)
     {
       Serial.println("Try hard coded server");
-      testBridge(SERVER_MAC,SERVER_CHANNEL);
-
-      if (!haveServer)
+      if (testBridge(SERVER_MAC,SERVER_CHANNEL))
       {
-          Serial.println("Failed to add hard coded server");
+        return true;
       }
+      Serial.println("Failed to add hard coded server");
     }
 
-    if (!haveServer)
-    {
-      for (uint8_t i = 0; i < sizeof(discoverChannels); i++) {
-
-        if (haveServer)
-          break;
-
-        int ch = discoverChannels[i];
-
-        testBridge(WIFI_BROADCAST_ADDR,ch);         
+    for (uint8_t i = 0; i < sizeof(discoverChannels); i++) {
+      int ch = discoverChannels[i];
+      if ((-1 != lastServerChannel) && (ch == lastServerChannel))
+      {
+        continue;
+      }
+      if (ch == SERVER_CHANNEL)
+      {
+        continue;
+      }
+      if (testBridge(WIFI_BROADCAST_ADDR,ch))
+      {
+        return true;
       }
     }
 
@@ -687,14 +749,18 @@ void processQCommands(int max)
 }
 
 // ---------------- ESP-NOW callbacks (core-version aware) ----------------
-// Shared packet parser (called from either callback signature)
-//static void onDataRecv(const uint8_t *mac,const uint8_t *data, int len) {
-static void onDataRecv(const uint8_t* mac,const uint8_t *data, int len) {
-
-  Serial.print("Message recieved: "); 
+static void linkRxAlive() {
   lastServerContactMs = millis();
+  sendFailCnt = 0;
+  sendBackoffMs = SEND_BACKOFF_MIN_MS;
+  nextSendAttemptMs = 0;
+}
 
-  if (len < 1) return;
+static void handleEspNowPacket(const uint8_t* mac, const uint8_t *data, int len) {
+
+  Serial.print("Message recieved: ");
+
+  if (len < 1 || mac == nullptr) return;
 
   Serial.println((MsgType)data[0]);
 
@@ -723,6 +789,8 @@ static void onDataRecv(const uint8_t* mac,const uint8_t *data, int len) {
             lastServerChannel = foundServer.channel;
             memcpy(lastServerMac,mac,sizeof(lastServerMac));
             haveServer = true;
+            discoverAck = true;
+            linkRxAlive();
           }
         }
 
@@ -742,11 +810,14 @@ static void onDataRecv(const uint8_t* mac,const uint8_t *data, int len) {
           memcpy(lastServerMac,foundServer.mac,sizeof(foundServer.mac));
 
           Serial.printf("Server Registered: %s (%d)\n",macToTopicId(foundServer.mac),foundServer.channel);
+          discoverAck = true;
+          linkRxAlive();
         }
       }
       break;
     case MSG_CMD:
       Serial.println("MSG_CMD");
+      linkRxAlive();
       if (len >= sizeof(CmdInfo)) {
         queueProcessCmd(data,len);
       }
@@ -754,23 +825,50 @@ static void onDataRecv(const uint8_t* mac,const uint8_t *data, int len) {
   }
 }
 
-void onSendCb(const uint8_t *mac, esp_now_send_status_t status) {
-
-    if (status != ESP_NOW_SEND_SUCCESS)
-    {
-      //lastSentStatus = status;
-      //esp_err_t lastErr = esp_now_err();  // IDF 5.x: gives the esp_err_t of the queued send
-      Serial.printf("TX to %02X:%02X:%02X:%02X:%02X:%02X -> %s (err=%d)\n",
-                    mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
-                    status == ESP_NOW_SEND_SUCCESS ? "OK" : "FAIL",
-                    status);
-      sendOk = false;
-    }
-    else
-    {
-      sendOk = true;
-    }
+#if defined(ESP_ARDUINO_VERSION) && ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0)
+static void onDataRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
+  const uint8_t *mac = (info && info->src_addr) ? info->src_addr : nullptr;
+  if (info && info->rx_ctrl) {
+    g_rssi = info->rx_ctrl->rssi;
+  }
+  handleEspNowPacket(mac, data, len);
 }
+#else
+static void onDataRecv(const uint8_t* mac, const uint8_t *data, int len) {
+  handleEspNowPacket(mac, data, len);
+}
+#endif
+
+static void noteTxStatus(esp_now_send_status_t status) {
+  if (!txWait)
+  {
+    return;
+  }
+  txWait = false;
+  if (status == ESP_NOW_SEND_SUCCESS)
+  {
+    txState = 1;
+    sendOk = true;
+  }
+  else
+  {
+    txState = -1;
+    sendOk = false;
+    Serial.printf("TX FAIL (status=%d)\n", (int)status);
+  }
+}
+
+#if defined(ESP_ARDUINO_VERSION) && ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 3, 0)
+static void onSendCb(const esp_now_send_info_t *tx_info, esp_now_send_status_t status) {
+  (void)tx_info;
+  noteTxStatus(status);
+}
+#else
+static void onSendCb(const uint8_t *mac, esp_now_send_status_t status) {
+  (void)mac;
+  noteTxStatus(status);
+}
+#endif
 
 void setupWiFi() {
   WiFi.mode(WIFI_STA);
@@ -786,25 +884,36 @@ void setupWiFi() {
   esp_now_register_recv_cb(onDataRecv);  
   esp_now_register_send_cb(onSendCb);
 
+  // Callback stays registered so a short RSSI sample can run on cores that
+  // do not report RSSI in the ESP-NOW recv info. Promiscuous mode stays off.
   esp_wifi_set_promiscuous_rx_cb(promiscuousRxCB);
-  esp_wifi_set_promiscuous(true);  
+  radioArmedForCommands();
 
   // clear out errors
   queueSendMsgString(MSG_ERROR,"Started");
 
   Serial.println("Scanning for LAN bridges...");
+  lastFullSweepMs = millis();
   if (discoverBridges(15000))
   {
     Serial.println("Bridge found.");  
     lastServerContactMs = millis();
     lastPingTime = lastServerContactMs;
+    sendFailCnt = 0;
+    sendBackoffMs = SEND_BACKOFF_MIN_MS;
+    nextSendAttemptMs = 0;
   }
   else
   {
-    Serial.println("No bridge found. Going to sleep.");  
-    esp_sleep_enable_timer_wakeup(SLEEP_NO_BRIDGE * uMS_TO_microS_FACTOR);
-    esp_deep_sleep_start();
+    // Stay awake on the last known channel. Deep sleep cannot receive a
+    // remote open/relay, and those need to land in under a second once the
+    // bridge is on this channel.
+    uint8_t ch = (lastServerChannel > 0) ? (uint8_t)lastServerChannel : SERVER_CHANNEL;
+    Serial.println("No bridge found. Staying awake to receive commands.");
+    lockChannel(ch);
+    nextListenProbeMs = millis() + listenBackoffMs;
   }
+  radioArmedForCommands();
 }
 
 void setRelayTopic(const char *topic, const char *payload, int retain, int qos, bool dup)
@@ -884,6 +993,7 @@ void runMotorOpen() {
   while ((millis() - startTime) < openTime)
   {
     delay(10);
+    processQCommands(4);
     int reading = digitalRead(DOOR_OPENED_PIN);
     if (LOW == reading)
     {
@@ -921,6 +1031,7 @@ void runMotorClose() {
   while ((millis() - startTime) < closeTime)
   {
     delay(10);
+    processQCommands(4);
     int reading = digitalRead(DOOR_CLOSED_PIN);
     if (LOW == reading)
     {
@@ -1026,7 +1137,14 @@ void updateStatus()
     Serial.print(voltage_in, 2);
     Serial.println(" V");
 
-    // update wifi status
+    // update wifi status. On Arduino core 3+ this is the peer RSSI from the
+    // last ESP-NOW receive. Older cores sniff the channel briefly.
+#if !(defined(ESP_ARDUINO_VERSION) && ESP_ARDUINO_VERSION >= ESP_ARDUINO_VERSION_VAL(3, 0, 0))
+    esp_wifi_set_promiscuous(true);
+    delay(100);
+    esp_wifi_set_promiscuous(false);
+    esp_wifi_set_ps(WIFI_PS_NONE);
+#endif
     Serial.print("update WiFi dB: ");        
     Serial.println(g_rssi);
     queueSendMsgInt32(MSG_WIFIDB,g_rssi);   
@@ -1174,108 +1292,209 @@ void checkDoorStateChange()
 
 
 // ---------------- Send with retries ----------------
-static bool sendAndWait(const uint8_t *buf, size_t len, uint32_t timeoutMs = 800) {
-  sendOk = false;
-
-  for (uint8_t attempt = 0; attempt < 3; attempt++) {
-    esp_err_t err = esp_now_send(foundServer.mac, buf, len);
-    if (err != ESP_OK) {
-        Serial.printf("esp_now_send failed: %s (0x%X)\n",
-                      esp_err_to_name(err), err);
-        delay(500);
-    }    
-    else
-    {
-      uint32_t stop = millis() + timeoutMs;
-      while (!sendOk && (millis() < stop)) 
-        delay(100);
-    }
-
-    // keep track of failures
-    if (sendOk)
-    {
-      sendFailCnt = 0;
-      break;
-    }
-    else
-    {
-      sendFailCnt++;
-    }
+static void noteSendFailure() {
+  nextSendAttemptMs = millis() + sendBackoffMs;
+  uint32_t next = sendBackoffMs * 2;
+  if (next > SEND_BACKOFF_MAX_MS)
+  {
+    next = SEND_BACKOFF_MAX_MS;
   }
-
-  return sendOk;
+  sendBackoffMs = next;
 }
 
-/// @brief Send all the waiting ESP-NOW messages 
-/// @param max 
+static void noteSendSuccess() {
+  sendFailCnt = 0;
+  sendBackoffMs = SEND_BACKOFF_MIN_MS;
+  nextSendAttemptMs = 0;
+  lastServerContactMs = millis();
+  sendOk = true;
+  printDoorState();
+}
+
+// Two short attempts. A FAIL callback ends that attempt immediately instead
+// of waiting out the whole timeout. Returns without looping forever.
+static bool sendAndWait(const uint8_t *buf, size_t len, uint32_t timeoutMs = SEND_ATTEMPT_TIMEOUT_MS) {
+  for (uint8_t attempt = 0; attempt < SEND_ATTEMPTS; attempt++) {
+    txState = 0;
+    sendOk = false;
+    txWait = true;
+    esp_err_t err = esp_now_send(foundServer.mac, buf, len);
+    if (err != ESP_OK) {
+        txWait = false;
+        Serial.printf("esp_now_send failed: %s (0x%X)\n",
+                      esp_err_to_name(err), err);
+        sendFailCnt++;
+        delay(20);
+        continue;
+    }
+
+    uint32_t start = millis();
+    while (txState == 0 && (millis() - start) < timeoutMs)
+    {
+      // A remote relay/open queued during the ACK wait still runs immediately.
+      processQCommands(2);
+      delay(5);
+    }
+    txWait = false;
+
+    if (txState == 1)
+    {
+      sendOk = true;
+      return true;
+    }
+
+    sendFailCnt++;
+    if (txState == 0)
+    {
+      Serial.println("TX timeout");
+    }
+    delay(20);
+  }
+
+  sendOk = false;
+  return false;
+}
+
+/// @brief Send waiting ESP-NOW messages, or one short probe if the link is failing.
+/// @param max
 void sendQMessages(int max)
 {
-  int sendCnt = 0;
-
-  if (haveServer)
+  if (!haveServer)
   {
-    while ((sendMsgQ.size() > 0) && (sendCnt < max))
-    {      
-      MsgInfo info = sendMsgQ.front();
-
-      //Serial.printf("sendQMessages: to %s qsize=%d\n",macToTopicId(foundServer.mac),sendMsgQ.size());
-
-      if (sendAndWait(info.buffer,info.bufferLen))
-      {
-        // free buff
-        if (info.bufferLen > 0)
-        {
-          free(info.buffer);
-          info.buffer = nullptr;
-          info.bufferLen = 0;
-        }
-
-        // remove command
-        sendMsgQ.pop_front();
-        sendCnt++;
-      }
-    }
+    return;
   }
+  if ((int32_t)(millis() - nextSendAttemptMs) < 0)
+  {
+    return;
+  }
+
+  // One small registration probe instead of replaying the whole queue into a dead peer.
+  if (sendFailCnt > 0)
+  {
+    uint8_t regInfo[4] = {MSG_REGREQ, PROTOCOL_VERSION, 0, 0};
+    if (!sendAndWait(regInfo, sizeof(regInfo)))
+    {
+      noteSendFailure();
+      return;
+    }
+    noteSendSuccess();
+  }
+
+  int sendCnt = 0;
+  while ((sendMsgQ.size() > 0) && (sendCnt < max))
+  {
+    MsgInfo info = sendMsgQ.front();
+
+    if (!sendAndWait(info.buffer, info.bufferLen))
+    {
+      // Leave it queued. Caller must not spin.
+      noteSendFailure();
+      return;
+    }
+
+    if (info.bufferLen > 0)
+    {
+      free(info.buffer);
+      info.buffer = nullptr;
+      info.bufferLen = 0;
+    }
+    sendMsgQ.pop_front();
+    sendCnt++;
+    noteSendSuccess();
+  }
+}
+
+// One broadcast on the listen channel. No multi-second wait.
+void quietListenProbe()
+{
+  uint8_t ch = (lastServerChannel > 0) ? (uint8_t)lastServerChannel : SERVER_CHANNEL;
+  discoverAck = false;
+  lockChannel(ch);
+  addPeer(WIFI_BROADCAST_ADDR, ch);
+  if (sendRequest(WIFI_BROADCAST_ADDR))
+  {
+    waitForDiscover(200);
+  }
+  if (!(discoverAck && haveServer))
+  {
+    esp_now_del_peer(WIFI_BROADCAST_ADDR);
+    haveServer = false;
+  }
+  radioArmedForCommands();
 }
 
 void checkForServerReconnect()
 {
-  if ((sendFailCnt > MAX_SEND_FAIL_CNT) || ((millis() - lastServerContactMs) > MAX_SERVER_TIMEOUT))
-  {    
-    if ((millis() - lastReconnectAttempt) > MISSING_BRIDGE_RETEST)
+  uint32_t now = millis();
+
+  if (haveServer)
+  {
+    bool timedOut = (lastServerContactMs != 0) && ((now - lastServerContactMs) > MAX_SERVER_TIMEOUT);
+    if (((sendFailCnt > MAX_SEND_FAIL_CNT) || timedOut)
+        && ((now - lastFullSweepMs) >= FULL_SWEEP_INTERVAL))
     {
-      Serial.println("Bridge not responding. Trying to reconnect");  
-      if (discoverBridges(15000))
+      Serial.println("Bridge not responding. Channel sweep.");
+      lastFullSweepMs = now;
+      if (discoverBridges(0))
       {
-        Serial.println("Bridge found.");  
-        lastServerContactMs = millis();
+        Serial.println("Bridge found.");
+        noteSendSuccess();
         lastPingTime = lastServerContactMs;
-        lastReconnectAttempt = 0;
-        sendFailCnt = 0;
       }
       else
       {
-        lastReconnectAttempt = millis();
+        Serial.println("Sweep found nothing. Still listening.");
       }
+      radioArmedForCommands();
     }
+    return;
+  }
 
-    // Serial.println("Bridge not responding. Going to sleep.");  
-    // esp_sleep_enable_timer_wakeup(SLEEP_NO_BRIDGE * uMS_TO_microS_FACTOR);
-    // esp_deep_sleep_start();
-    
+  if ((now - lastFullSweepMs) >= FULL_SWEEP_INTERVAL)
+  {
+    Serial.println("No bridge. Channel sweep.");
+    lastFullSweepMs = now;
+    if (discoverBridges(0))
+    {
+      Serial.println("Bridge found.");
+      noteSendSuccess();
+      listenBackoffMs = LISTEN_PROBE_MIN_MS;
+      lastPingTime = lastServerContactMs;
+    }
+    radioArmedForCommands();
+    return;
+  }
+
+  if ((int32_t)(now - nextListenProbeMs) >= 0)
+  {
+    Serial.println("Quiet bridge probe");
+    quietListenProbe();
+    nextListenProbeMs = millis() + listenBackoffMs;
+    uint32_t next = listenBackoffMs * 2;
+    if (next > LISTEN_PROBE_MAX_MS)
+    {
+      next = LISTEN_PROBE_MAX_MS;
+    }
+    listenBackoffMs = next;
+    if (haveServer)
+    {
+      noteSendSuccess();
+      listenBackoffMs = LISTEN_PROBE_MIN_MS;
+      lastPingTime = lastServerContactMs;
+    }
   }
 }
 
 void loop() {
 
+  // Commands first so a remote open/relay is not stuck behind radio maintenance.
+  processQCommands(4);
+
   checkForServerReconnect();
 
-  //Serial.print(".");
   checkDoorStateChange();
 
   checkManualDoorSwitch();
-
-  sendQMessages(10);
 
   if (closeDoor)
   {
@@ -1290,9 +1509,9 @@ void loop() {
 
   updateStatus();
 
-  processQCommands(4);
-
   sendQMessages(4);
+
+  processQCommands(4);
   
   delay(20);
 }
